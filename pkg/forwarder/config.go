@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/prometheus/common/config"
 	"github.com/prometheus/common/model"
@@ -19,6 +20,10 @@ type APIVersion string
 const (
 	APIv1 APIVersion = "v1"
 	APIv2 APIVersion = "v2"
+
+	defaultScheme     = "http"
+	defaultAPIVersion = APIv2
+	defaultTimeout    = model.Duration(10 * time.Second)
 )
 
 type AlertingConfig struct {
@@ -45,6 +50,10 @@ type ClientConfig struct {
 	ProxyURL string `yaml:"proxy_url"`
 	// TLSConfig to use to connect to the targets.
 	TLSConfig TLSConfig `yaml:"tls_config"`
+	// ForwardHeaders controls whether incoming webhook request headers are
+	// copied onto requests sent to upstream Alertmanagers. Defaults to false
+	// when the key is omitted.
+	ForwardHeaders bool `yaml:"forward_headers"`
 }
 
 // TLSConfig configures TLS connections.
@@ -99,7 +108,24 @@ func loadAlertingConfig(configFile string) (*AlertingConfig, error) {
 	if err := dec.Decode(alertingCfg); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal configurations: %v", err)
 	}
+	for i := range alertingCfg.Alertmanagers {
+		applyAlertmanagerDefaults(&alertingCfg.Alertmanagers[i])
+	}
 	return alertingCfg, nil
+}
+
+// applyAlertmanagerDefaults fills omitted alertmanager fields with defaults:
+// scheme=http, path_prefix="" (empty), api_version=v2, timeout=10s.
+func applyAlertmanagerDefaults(amcfg *AlertmanagerConfig) {
+	if amcfg.EndpointsConfig.Scheme == "" {
+		amcfg.EndpointsConfig.Scheme = defaultScheme
+	}
+	if amcfg.APIVersion == "" {
+		amcfg.APIVersion = defaultAPIVersion
+	}
+	if amcfg.Timeout == 0 {
+		amcfg.Timeout = defaultTimeout
+	}
 }
 
 // createHTTPClient returns a new HTTP client based on alertmanager configuration

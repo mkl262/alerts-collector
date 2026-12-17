@@ -102,6 +102,56 @@ func TestServeRejectsInvalidJSON(t *testing.T) {
 	}
 }
 
+func TestServeForwardsHeadersWhenEnabled(t *testing.T) {
+	t.Parallel()
+
+	var gotHeader string
+	ok := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeader = r.Header.Get("X-Tenant-Id")
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ok.Close()
+
+	wh := newTestWebhookWithForwardHeaders(t, true, ok.URL)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(sampleWebhookBody()))
+	req.Header.Set("X-Tenant-Id", "tenant-a")
+	wh.Serve(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected status %d, got %d (body=%s)", http.StatusOK, rec.Code, rec.Body.String())
+	}
+	if gotHeader != "tenant-a" {
+		t.Fatalf("expected forwarded X-Tenant-Id %q, got %q", "tenant-a", gotHeader)
+	}
+}
+
+func TestServeDoesNotForwardHeadersByDefault(t *testing.T) {
+	t.Parallel()
+
+	var gotHeader string
+	ok := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeader = r.Header.Get("X-Tenant-Id")
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ok.Close()
+
+	wh := newTestWebhook(t, ok.URL)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(sampleWebhookBody()))
+	req.Header.Set("X-Tenant-Id", "tenant-a")
+	wh.Serve(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected status %d, got %d (body=%s)", http.StatusOK, rec.Code, rec.Body.String())
+	}
+	if gotHeader != "" {
+		t.Fatalf("expected headers not to be forwarded by default, got %q", gotHeader)
+	}
+}
+
 func TestHealthz(t *testing.T) {
 	t.Parallel()
 
@@ -142,7 +192,7 @@ func TestRunAndShutdown(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 	_ = ln.Close()
 
-	fwder, err := forwarder.NewForwarder(log.NewNopLogger(), writeAlertmanagersConfig(t))
+	fwder, err := forwarder.NewForwarder(log.NewNopLogger(), writeAlertmanagersConfig(t, false))
 	if err != nil {
 		t.Fatalf("NewForwarder: %v", err)
 	}
@@ -191,8 +241,13 @@ func TestRunAndShutdown(t *testing.T) {
 
 func newTestWebhook(t *testing.T, rawURLs ...string) *Webhook {
 	t.Helper()
+	return newTestWebhookWithForwardHeaders(t, false, rawURLs...)
+}
 
-	fwder, err := forwarder.NewForwarder(log.NewNopLogger(), writeAlertmanagersConfig(t, rawURLs...))
+func newTestWebhookWithForwardHeaders(t *testing.T, forwardHeaders bool, rawURLs ...string) *Webhook {
+	t.Helper()
+
+	fwder, err := forwarder.NewForwarder(log.NewNopLogger(), writeAlertmanagersConfig(t, forwardHeaders, rawURLs...))
 	if err != nil {
 		t.Fatalf("NewForwarder: %v", err)
 	}
@@ -207,7 +262,7 @@ func newTestWebhook(t *testing.T, rawURLs ...string) *Webhook {
 	return wh
 }
 
-func writeAlertmanagersConfig(t *testing.T, rawURLs ...string) string {
+func writeAlertmanagersConfig(t *testing.T, forwardHeaders bool, rawURLs ...string) string {
 	t.Helper()
 
 	var b strings.Builder
@@ -225,6 +280,10 @@ func writeAlertmanagersConfig(t *testing.T, rawURLs ...string) string {
 		}
 		fmt.Fprintf(&b, "    api_version: v2\n")
 		fmt.Fprintf(&b, "    timeout: 2s\n")
+		if forwardHeaders {
+			fmt.Fprintf(&b, "    http_config:\n")
+			fmt.Fprintf(&b, "      forward_headers: true\n")
+		}
 	}
 
 	path := filepath.Join(t.TempDir(), "config.yaml")

@@ -23,11 +23,27 @@ import (
 
 // Alertmanager is an HTTP client that can send alerts to an alertmanager endpoint
 type Alertmanager struct {
-	logger    log.Logger
-	endpoints []*url.URL
-	client    *http.Client
-	timeout   time.Duration
-	version   APIVersion
+	logger         log.Logger
+	endpoints      []*url.URL
+	client         *http.Client
+	timeout        time.Duration
+	version        APIVersion
+	forwardHeaders bool
+}
+
+// hopByHopHeaders are connection-level headers that must not be forwarded.
+var hopByHopHeaders = map[string]struct{}{
+	"Connection":          {},
+	"Keep-Alive":          {},
+	"Proxy-Authenticate":  {},
+	"Proxy-Authorization": {},
+	"Te":                  {},
+	"Trailers":            {},
+	"Transfer-Encoding":   {},
+	"Upgrade":             {},
+	"Host":                {},
+	"Content-Length":      {},
+	"Content-Type":        {},
 }
 
 // NewAlertmanager construct new Alertmanager client
@@ -42,6 +58,8 @@ func NewAlertmanager(l log.Logger, amcfg AlertmanagerConfig) (*Alertmanager, err
 		return nil, fmt.Errorf("failed to get endpoint addresses")
 	}
 
+	applyAlertmanagerDefaults(&amcfg)
+
 	var urls []*url.URL
 	for _, addr := range amcfg.EndpointsConfig.StaticAddresses {
 		urls = append(urls,
@@ -54,16 +72,17 @@ func NewAlertmanager(l log.Logger, amcfg AlertmanagerConfig) (*Alertmanager, err
 	}
 
 	return &Alertmanager{
-		logger:    l,
-		endpoints: urls,
-		client:    client,
-		timeout:   time.Duration(amcfg.Timeout),
-		version:   amcfg.APIVersion,
+		logger:         l,
+		endpoints:      urls,
+		client:         client,
+		timeout:        time.Duration(amcfg.Timeout),
+		version:        amcfg.APIVersion,
+		forwardHeaders: amcfg.HTTPClientConfig.ForwardHeaders,
 	}, nil
 }
 
 // postAlerts post the alert to upstream alertmanager
-func (am *Alertmanager) postAlerts(ctx context.Context, u url.URL, r io.Reader) error {
+func (am *Alertmanager) postAlerts(ctx context.Context, u url.URL, r io.Reader, headers http.Header) error {
 	req, err := http.NewRequest("POST", u.String(), r)
 	if err != nil {
 		return err
@@ -76,6 +95,9 @@ func (am *Alertmanager) postAlerts(ctx context.Context, u url.URL, r io.Reader) 
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req = req.WithContext(ctx)
+	if am.forwardHeaders {
+		copyRequestHeaders(req.Header, headers)
+	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := am.client.Do(req)
@@ -89,6 +111,19 @@ func (am *Alertmanager) postAlerts(ctx context.Context, u url.URL, r io.Reader) 
 		return fmt.Errorf("bad response status %v from %q", resp.Status, u.String())
 	}
 	return nil
+}
+
+// copyRequestHeaders copies incoming webhook headers onto the outbound request,
+// skipping hop-by-hop and body-framing headers.
+func copyRequestHeaders(dst, src http.Header) {
+	for key, values := range src {
+		if _, skip := hopByHopHeaders[http.CanonicalHeaderKey(key)]; skip {
+			continue
+		}
+		for _, value := range values {
+			dst.Add(key, value)
+		}
+	}
 }
 
 // Forwarder forwards alerts to a dynamic set of upstream alertmanagers
@@ -136,8 +171,10 @@ func NewForwarder(l log.Logger, amConfigFile string) (*Forwarder, error) {
 	}, nil
 }
 
-// Forward an alert batch to all given Alertmanager
-func (fwder *Forwarder) Forward(ctx context.Context, alerts template.Alerts) error {
+// Forward an alert batch to all given Alertmanager.
+// When an Alertmanager has forward_headers enabled, headers from the incoming
+// webhook request are copied onto the outbound Alertmanager request.
+func (fwder *Forwarder) Forward(ctx context.Context, alerts template.Alerts, headers http.Header) error {
 	if len(alerts) == 0 {
 		_ = level.Warn(fwder.logger).Log("msg", "no alert to forward")
 		return nil
@@ -177,7 +214,7 @@ func (fwder *Forwarder) Forward(ctx context.Context, alerts template.Alerts) err
 				_ = level.Debug(fwder.logger).Log("msg", "forward alerts", "alertmanager", u.Host, "numAlerts", len(alerts))
 				u.Path = path.Join(u.Path, fmt.Sprintf("/api/%s/alerts", string(am.version)))
 
-				if err := am.postAlerts(ctx, u, bytes.NewReader(payload[am.version])); err != nil {
+				if err := am.postAlerts(ctx, u, bytes.NewReader(payload[am.version]), headers); err != nil {
 					_ = level.Warn(fwder.logger).Log(
 						"msg", "forwarding alerts failed",
 						"alertmanager", u.Host,

@@ -17,6 +17,7 @@ import (
 
 	"github.com/go-kit/log"
 	"github.com/prometheus/alertmanager/template"
+	"github.com/prometheus/common/model"
 )
 
 func TestForwardSucceedsWhenSomeAlertmanagersUnavailable(t *testing.T) {
@@ -45,7 +46,7 @@ func TestForwardSucceedsWhenSomeAlertmanagersUnavailable(t *testing.T) {
 	defer fail.Close()
 
 	fwder := newTestForwarder(t, ok.URL, fail.URL)
-	err := fwder.Forward(context.Background(), sampleAlerts())
+	err := fwder.Forward(context.Background(), sampleAlerts(), nil)
 	if err != nil {
 		t.Fatalf("expected success when at least one alertmanager accepts alerts, got: %v", err)
 	}
@@ -71,7 +72,7 @@ func TestForwardFailsWhenAllAlertmanagersUnavailable(t *testing.T) {
 	defer failB.Close()
 
 	fwder := newTestForwarder(t, failA.URL, failB.URL)
-	err := fwder.Forward(context.Background(), sampleAlerts())
+	err := fwder.Forward(context.Background(), sampleAlerts(), nil)
 	if err == nil {
 		t.Fatal("expected error when all alertmanagers are unavailable")
 	}
@@ -86,7 +87,7 @@ func TestForwardSucceedsWhenOneEndpointIsUnreachable(t *testing.T) {
 	defer ok.Close()
 
 	fwder := newTestForwarder(t, ok.URL, "http://127.0.0.1:1")
-	err := fwder.Forward(context.Background(), sampleAlerts())
+	err := fwder.Forward(context.Background(), sampleAlerts(), nil)
 	if err != nil {
 		t.Fatalf("expected success when one endpoint is unreachable but another succeeds, got: %v", err)
 	}
@@ -96,7 +97,7 @@ func TestForwardEmptyAlerts(t *testing.T) {
 	t.Parallel()
 
 	fwder := &Forwarder{logger: log.NewNopLogger()}
-	if err := fwder.Forward(context.Background(), nil); err != nil {
+	if err := fwder.Forward(context.Background(), nil, nil); err != nil {
 		t.Fatalf("expected nil error for empty alerts, got: %v", err)
 	}
 }
@@ -127,11 +128,78 @@ func TestForwardAPIv1(t *testing.T) {
 		}},
 		versions: []APIVersion{APIv1},
 	}
-	if err := fwder.Forward(context.Background(), sampleAlerts()); err != nil {
+	if err := fwder.Forward(context.Background(), sampleAlerts(), nil); err != nil {
 		t.Fatalf("Forward: %v", err)
 	}
 	if gotPath != "/api/v1/alerts" {
 		t.Fatalf("expected /api/v1/alerts, got %q", gotPath)
+	}
+}
+
+func TestForwardHeadersEnabled(t *testing.T) {
+	t.Parallel()
+
+	var gotTenant, gotContentType string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotTenant = r.Header.Get("X-Tenant-Id")
+		gotContentType = r.Header.Get("Content-Type")
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse url: %v", err)
+	}
+	fwder := &Forwarder{
+		logger: log.NewNopLogger(),
+		alertmanagers: []*Alertmanager{{
+			logger:         log.NewNopLogger(),
+			endpoints:      []*url.URL{u},
+			client:         &http.Client{Timeout: 2 * time.Second},
+			timeout:        2 * time.Second,
+			version:        APIv2,
+			forwardHeaders: true,
+		}},
+		versions: []APIVersion{APIv2},
+	}
+	headers := http.Header{}
+	headers.Set("X-Tenant-Id", "tenant-a")
+	headers.Set("Content-Type", "text/plain")
+	headers.Set("Host", "should-not-forward")
+
+	if err := fwder.Forward(context.Background(), sampleAlerts(), headers); err != nil {
+		t.Fatalf("Forward: %v", err)
+	}
+	if gotTenant != "tenant-a" {
+		t.Fatalf("expected forwarded X-Tenant-Id %q, got %q", "tenant-a", gotTenant)
+	}
+	if gotContentType != "application/json" {
+		t.Fatalf("expected Content-Type application/json, got %q", gotContentType)
+	}
+}
+
+func TestForwardHeadersDisabledByDefault(t *testing.T) {
+	t.Parallel()
+
+	var gotHeader string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeader = r.Header.Get("X-Tenant-Id")
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	fwder := newTestForwarder(t, srv.URL)
+	headers := http.Header{}
+	headers.Set("X-Tenant-Id", "tenant-a")
+
+	if err := fwder.Forward(context.Background(), sampleAlerts(), headers); err != nil {
+		t.Fatalf("Forward: %v", err)
+	}
+	if gotHeader != "" {
+		t.Fatalf("expected headers not to be forwarded by default, got %q", gotHeader)
 	}
 }
 
@@ -141,11 +209,14 @@ func TestNewAlertmanager(t *testing.T) {
 	am, err := NewAlertmanager(log.NewNopLogger(), AlertmanagerConfig{
 		EndpointsConfig: EndpointsConfig{
 			StaticAddresses: []string{"alertmanager.example.com:9093"},
-			Scheme:          "http",
+			Scheme:          "https",
 			PathPrefix:      "/prefix",
 		},
-		APIVersion: APIv2,
-		Timeout:    0,
+		APIVersion: APIv1,
+		Timeout:    model.Duration(5 * time.Second),
+		HTTPClientConfig: ClientConfig{
+			ForwardHeaders: true,
+		},
 	})
 	if err != nil {
 		t.Fatalf("NewAlertmanager: %v", err)
@@ -153,11 +224,48 @@ func TestNewAlertmanager(t *testing.T) {
 	if len(am.endpoints) != 1 {
 		t.Fatalf("expected 1 endpoint, got %d", len(am.endpoints))
 	}
+	if am.endpoints[0].Scheme != "https" {
+		t.Fatalf("unexpected scheme: %q", am.endpoints[0].Scheme)
+	}
 	if am.endpoints[0].Host != "alertmanager.example.com:9093" {
 		t.Fatalf("unexpected host: %q", am.endpoints[0].Host)
 	}
 	if am.endpoints[0].Path != "/prefix" {
 		t.Fatalf("unexpected path: %q", am.endpoints[0].Path)
+	}
+	if am.version != APIv1 {
+		t.Fatalf("unexpected api version: %q", am.version)
+	}
+	if am.timeout != 5*time.Second {
+		t.Fatalf("unexpected timeout: %v", am.timeout)
+	}
+	if !am.forwardHeaders {
+		t.Fatal("expected forwardHeaders to be true")
+	}
+}
+
+func TestNewAlertmanagerDefaults(t *testing.T) {
+	t.Parallel()
+
+	am, err := NewAlertmanager(log.NewNopLogger(), AlertmanagerConfig{
+		EndpointsConfig: EndpointsConfig{
+			StaticAddresses: []string{"alertmanager.example.com:9093"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAlertmanager: %v", err)
+	}
+	if am.endpoints[0].Scheme != "http" {
+		t.Fatalf("expected default scheme http, got %q", am.endpoints[0].Scheme)
+	}
+	if am.endpoints[0].Path != "/" {
+		t.Fatalf("expected default path /, got %q", am.endpoints[0].Path)
+	}
+	if am.version != APIv2 {
+		t.Fatalf("expected default api version %q, got %q", APIv2, am.version)
+	}
+	if am.timeout != 10*time.Second {
+		t.Fatalf("expected default timeout 10s, got %v", am.timeout)
 	}
 }
 
@@ -231,7 +339,7 @@ func TestPostAlertsDefaultTimeout(t *testing.T) {
 		client:  &http.Client{},
 		timeout: 0,
 	}
-	if err := am.postAlerts(context.Background(), *u, strings.NewReader(`[]`)); err != nil {
+	if err := am.postAlerts(context.Background(), *u, strings.NewReader(`[]`), nil); err != nil {
 		t.Fatalf("postAlerts: %v", err)
 	}
 }

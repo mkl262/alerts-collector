@@ -6,6 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/prometheus/common/model"
 )
 
 func TestBasicAuthIsZero(t *testing.T) {
@@ -56,6 +59,65 @@ func TestLoadAlertingConfig(t *testing.T) {
 	}
 	if len(am.EndpointsConfig.StaticAddresses) != 1 || am.EndpointsConfig.StaticAddresses[0] != "alertmanager.example.com:9093" {
 		t.Fatalf("unexpected static addresses: %#v", am.EndpointsConfig.StaticAddresses)
+	}
+	if am.HTTPClientConfig.ForwardHeaders {
+		t.Fatal("expected forward_headers to default to false when omitted")
+	}
+}
+
+func TestLoadAlertingConfigDefaults(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	content := []byte(`alertmanagers:
+  - static_configs:
+      - alertmanager.example.com:9093
+`)
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := loadAlertingConfig(path)
+	if err != nil {
+		t.Fatalf("loadAlertingConfig: %v", err)
+	}
+	am := cfg.Alertmanagers[0]
+	if am.EndpointsConfig.Scheme != "http" {
+		t.Fatalf("expected default scheme %q, got %q", "http", am.EndpointsConfig.Scheme)
+	}
+	if am.EndpointsConfig.PathPrefix != "" {
+		t.Fatalf("expected default path_prefix empty string, got %q", am.EndpointsConfig.PathPrefix)
+	}
+	if am.APIVersion != APIv2 {
+		t.Fatalf("expected default api_version %q, got %q", APIv2, am.APIVersion)
+	}
+	if am.Timeout != model.Duration(10*time.Second) {
+		t.Fatalf("expected default timeout 10s, got %v", am.Timeout)
+	}
+}
+
+func TestLoadAlertingConfigForwardHeaders(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	content := []byte(`alertmanagers:
+  - static_configs:
+      - alertmanager.example.com:9093
+    scheme: http
+    api_version: v2
+    http_config:
+      forward_headers: true
+`)
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := loadAlertingConfig(path)
+	if err != nil {
+		t.Fatalf("loadAlertingConfig: %v", err)
+	}
+	if !cfg.Alertmanagers[0].HTTPClientConfig.ForwardHeaders {
+		t.Fatal("expected forward_headers to be true")
 	}
 }
 
