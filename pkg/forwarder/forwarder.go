@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"path"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,18 +33,20 @@ type Alertmanager struct {
 }
 
 // hopByHopHeaders are connection-level headers that must not be forwarded.
+// Keys are lowercase so lookups can be case-insensitive.
 var hopByHopHeaders = map[string]struct{}{
-	"Connection":          {},
-	"Keep-Alive":          {},
-	"Proxy-Authenticate":  {},
-	"Proxy-Authorization": {},
-	"Te":                  {},
-	"Trailers":            {},
-	"Transfer-Encoding":   {},
-	"Upgrade":             {},
-	"Host":                {},
-	"Content-Length":      {},
-	"Content-Type":        {},
+	"connection":          {},
+	"content-length":      {},
+	"content-type":        {},
+	"host":                {},
+	"keep-alive":          {},
+	"proxy-authenticate":  {},
+	"proxy-authorization": {},
+	"te":                  {},
+	"trailers":            {},
+	"transfer-encoding":   {},
+	"upgrade":             {},
+	"x-request-id":        {},
 }
 
 // NewAlertmanager construct new Alertmanager client
@@ -117,7 +120,7 @@ func (am *Alertmanager) postAlerts(ctx context.Context, u url.URL, r io.Reader, 
 // skipping hop-by-hop and body-framing headers.
 func copyRequestHeaders(dst, src http.Header) {
 	for key, values := range src {
-		if _, skip := hopByHopHeaders[http.CanonicalHeaderKey(key)]; skip {
+		if _, skip := hopByHopHeaders[strings.ToLower(key)]; skip {
 			continue
 		}
 		for _, value := range values {

@@ -180,6 +180,30 @@ func TestForwardHeadersEnabled(t *testing.T) {
 	}
 }
 
+func TestCopyRequestHeadersSkipsHopByHopRegardlessOfCase(t *testing.T) {
+	t.Parallel()
+
+	src := http.Header{
+		"connection":        []string{"keep-alive"},
+		"CONTENT-TYPE":      []string{"text/plain"},
+		"Host":              []string{"should-not-forward"},
+		"x-request-id":      []string{"req-1"},
+		"X-Tenant-Id":       []string{"tenant-a"},
+		"TRANSFER-ENCODING": []string{"chunked"},
+	}
+	dst := http.Header{}
+	copyRequestHeaders(dst, src)
+
+	if got := dst.Get("X-Tenant-Id"); got != "tenant-a" {
+		t.Fatalf("expected X-Tenant-Id to be copied, got %q", got)
+	}
+	for _, key := range []string{"Connection", "Content-Type", "Host", "X-Request-Id", "Transfer-Encoding"} {
+		if got := dst.Get(key); got != "" {
+			t.Fatalf("expected hop-by-hop header %q not to be copied, got %q", key, got)
+		}
+	}
+}
+
 func TestForwardHeadersDisabledByDefault(t *testing.T) {
 	t.Parallel()
 
